@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+.last_commit
+release_notes.md
+venv/
