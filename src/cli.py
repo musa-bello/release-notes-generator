@@ -10,7 +10,7 @@ from datetime import datetime
 @click.command()
 @click.option('--emoji', default='🚀', help='Emoji for the release')
 @click.option('--release-version', help='Release version (optional)')
-@click.option('--released-by', help='Who is releasing (optional, defaults to git config user.name)')
+@click.option('--released-by', help='Who is releasing (optional, defaults to release PR author)')
 @click.option('--output', '-o', default='release_notes.md', help='Output file')
 @click.option('--discord-webhook', help='Discord webhook URL to post the notes')
 def main(emoji, release_version, released_by, output, discord_webhook):
@@ -27,33 +27,51 @@ def main(emoji, release_version, released_by, output, discord_webhook):
         click.echo("Missing environment variables. Please set BITBUCKET_USERNAME, API_TOKENS, BITBUCKET_WORKSPACE, BITBUCKET_REPO in .env")
         return
 
-    if not released_by:
-        try:
-            released_by = subprocess.check_output(['git', 'config', 'user.name']).decode().strip()
-        except subprocess.CalledProcessError:
-            click.echo("Error getting git user name. Please provide --released-by")
-            return
-
     discord_webhook = discord_webhook or os.getenv('DISCORD_WEBHOOK_URL')
 
     client = BitbucketClient(username, token, workspace, repo)
 
-    release_date, cutoff_date = client.get_release_info()
-    if not release_date:
-        click.echo("No release PR found.")
+    current_release_pr, previous_release_pr = client.get_release_info()
+    if not current_release_pr:
+        click.echo("ERROR: No release PR found in the most recent merged PRs.", err=True)
+        click.echo("Possible causes:", err=True)
+        click.echo("  1. No PR with 'release' in the title merged to master branch", err=True)
+        click.echo("  2. Release PR title doesn't contain 'release' (case-insensitive)", err=True)
+        click.echo("  3. Release PR was merged to a different branch (not master)", err=True)
+        click.echo("  4. The most recent merged PR is not a release PR", err=True)
         return
+
+    # Extract author from release PR
+    if not released_by:
+        try:
+            released_by = current_release_pr['author']['display_name']
+        except (KeyError, TypeError):
+            # Fall back to git config if author not available
+            try:
+                released_by = subprocess.check_output(['git', 'config', 'user.name']).decode().strip()
+            except subprocess.CalledProcessError:
+                click.echo("Error getting release author. Please provide --released-by")
+                return
+
+    # Get release date from the release PR
+    release_date = current_release_pr['updated_on'][:10]  # YYYY-MM-DD
+    click.echo(f"Found release PR: #{current_release_pr['id']} - {current_release_pr['title']}")
+    click.echo(f"Release date: {release_date}")
+    if previous_release_pr:
+        click.echo(f"Previous release PR: #{previous_release_pr['id']} - {previous_release_pr['title']}")
 
     try:
-        prs = get_all_merged_prs(client, cutoff_date)
+        prs = get_all_merged_prs(client, current_release_pr, previous_release_pr)
     except Exception as e:
-        click.echo(f"Error fetching PRs: {e}")
+        click.echo(f"Error fetching PRs: {e}", err=True)
         return
-
-    # Use the date of the PR
-    if prs:
-        release_date = prs[0]['updated_on'][:10]
-    else:
-        release_date = datetime.now().strftime('%Y-%m-%d')
+    
+    if not prs:
+        click.echo("WARNING: No PRs found to include in release notes.", err=True)
+        click.echo("This could mean:", err=True)
+        click.echo("  1. The release PR doesn't contain any merge commits with PR IDs", err=True)
+        click.echo("  2. All commits in the release PR are release PRs (excluded by default)", err=True)
+        click.echo("  3. Unable to extract PR IDs from merge commit messages", err=True)
 
     context = {
         'emoji': emoji,
